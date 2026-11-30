@@ -40,6 +40,31 @@ struct Config: Codable {
     /// "glass" (macOS 26 Liquid Glass) or "solid".
     var style: String = "glass"
 
+    init() {}
+
+    /// Missing keys keep their defaults, so a config written by an older Spot still loads.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = Config()
+        hotkey = try c.decodeIfPresent(String.self, forKey: .hotkey) ?? d.hotkey
+        roots = try c.decodeIfPresent([String].self, forKey: .roots) ?? d.roots
+        excludePaths = try c.decodeIfPresent([String].self, forKey: .excludePaths) ?? d.excludePaths
+        excludeNames = try c.decodeIfPresent([String].self, forKey: .excludeNames) ?? d.excludeNames
+        excludeExtensions = try c.decodeIfPresent([String].self, forKey: .excludeExtensions) ?? d.excludeExtensions
+        packageExtensions = try c.decodeIfPresent([String].self, forKey: .packageExtensions) ?? d.packageExtensions
+        includeHidden = try c.decodeIfPresent(Bool.self, forKey: .includeHidden) ?? d.includeHidden
+        contentPrefix = try c.decodeIfPresent(String.self, forKey: .contentPrefix) ?? d.contentPrefix
+        aliases = try c.decodeIfPresent([String: String].self, forKey: .aliases) ?? d.aliases
+        style = try c.decodeIfPresent(String.self, forKey: .style) ?? d.style
+    }
+
+    func save() {
+        guard Config.demoDir == nil else { return }
+        try? FileManager.default.createDirectory(atPath: Config.dir, withIntermediateDirectories: true)
+        let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? enc.encode(self) { try? data.write(to: URL(fileURLWithPath: Config.path), options: .atomic) }
+    }
+
     static let dir = (NSHomeDirectory() as NSString).appendingPathComponent(".config/spot")
     static let path = (dir as NSString).appendingPathComponent("config.json")
 

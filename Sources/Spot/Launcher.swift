@@ -413,7 +413,7 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate, QLPreview
             if ch == "c", field.currentEditor()?.selectedRange.length ?? 0 == 0 {     // ⌘C with nothing selected
                 if current(selected) != nil { copyPath(); return true }
             }
-            if ch == "," { openConfig(); return true }
+            if ch == "," { hide(); Windows.shared.showPreferences(); return true }
             if ch == "w" || ch == "q" || ch == "h" { hide(); return true }            // close, never quit by accident
         case [.command, .option]:
             if isReturn || ch == "c" { copyPath(); return true }                      // ⌥⌘C copy path, like Finder
@@ -475,6 +475,8 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate, QLPreview
             case "quit": NSApp.terminate(nil)
             case "rebuild": engine.queue.async { [engine] in engine.rebuild() }
             case "config": openConfig()
+            case "prefs": hide(); Windows.shared.showPreferences()
+            case "setup": hide(); Windows.shared.showWelcome()
             case "reload": engine.reloadConfig()
             default: return
             }

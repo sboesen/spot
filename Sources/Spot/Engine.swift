@@ -124,6 +124,11 @@ final class Learning {
         save()
     }
 
+    func reset() {
+        picks = [:]; uses = [:]
+        save()
+    }
+
     func forget(path: String) {
         for k in picks.keys { picks[k]?.removeValue(forKey: path) }
         uses.removeValue(forKey: path)
@@ -284,7 +289,16 @@ final class Engine {
 
     static let snapshotPath = Config.demoDir.map { $0 + "/.spot/index.bin" } ?? expandTilde("~/Library/Caches/me.boesen.spot/index.bin")
 
-    init(config: Config) { self.config = config }
+    /// The window style the launcher was built with (a style change needs a restart).
+    let startupStyle: String
+
+    init(config: Config) { self.config = config; startupStyle = config.style }
+
+    /// "1,462,448 files indexed". Call on `queue`.
+    var statusLine: String {
+        let n = NumberFormatter.localizedString(from: NSNumber(value: index.count - index.deadCount), number: .decimal)
+        return "\(n) files indexed"
+    }
 
     /// Call on `queue`.
     var isIndexing: Bool { rebuilding && index.count == 0 }
@@ -543,12 +557,16 @@ final class Engine {
         }
 
         // Spot's own commands, only when asked for by name.
-        let commands = [("Rebuild Index", "rebuild"), ("Edit Config", "config"), ("Reload Config", "reload"), ("Quit Spot", "quit")]
+        let commands = [("Preferences", "prefs"), ("Settings", "prefs"), ("Setup", "setup"), ("Rebuild Index", "rebuild"),
+                        ("Edit Config", "config"), ("Reload Config", "reload"), ("Quit Spot", "quit")]
         if text.count >= 3 {
+            var shown = Set<String>()
             for (title, id) in commands {
                 let t = Token("Spot " + title)
                 let q = t.bytes.withUnsafeBufferPointer { tb in whole.bytes.withUnsafeBufferPointer { Matcher.score($0, tb.baseAddress!, tb.count, nil) } }
-                if q >= 580 { out.append(Item(kind: .command, title: "Spot: " + title, subtitle: "Command", path: id, score: q)) }
+                if q >= 580, shown.insert(id).inserted {
+                    out.append(Item(kind: .command, title: "Spot: " + title, subtitle: "Command", path: id, score: q))
+                }
             }
         }
 

@@ -10,6 +10,25 @@ Spotlight mixes many kinds of results, so the app you want can sit below setting
 
 ![The query “cale” in Spotlight and in Spot. Spotlight lists a Privacy & Security setting first, then Calendar, then a football player. Spot lists the Calendar app first, then calendar files and folders.](docs/spotlight-vs-spot.png)
 
+## Setup and preferences
+
+On first launch Spot opens a short welcome screen. From there you can:
+
+- grant access to Desktop, Documents, Downloads and iCloud Drive (macOS asks once per folder);
+- take over ⌘Space (this turns off Spotlight's shortcut);
+- start Spot at login.
+
+Preferences (⌘, in the launcher, or type `spot preferences`) cover:
+
+- the shortcut, and giving ⌘Space back to Spotlight;
+- start at login;
+- Liquid Glass or solid window style;
+- which folders are indexed, and whether hidden files are included;
+- the content-search prefix;
+- rebuilding the index and forgetting learned picks.
+
+Everything is also in `~/.config/spot/config.json`.
+
 ## Build and run
 
     ./build.sh                 # → build/Spot.app (signed with your Apple Development identity)
@@ -29,7 +48,7 @@ Spotlight mixes many kinds of results, so the app you want can sit below setting
 | ⌘↑ / ⌘↓ | First / last result |
 | Esc | Clear, then close |
 | ⌘W, ⌘Q, ⌘H | Close (Spot keeps running) |
-| ⌘, | Edit config |
+| ⌘, | Preferences |
 
 The search field has the usual text keys: ⌘A, ⌘C, ⌘X, ⌘V, ⌘Z, ⇧⌘Z, ⌥⌫, ⌘⌫, ⌘←/→, ⌥←/→, ⌃A/⌃E. `Spot --keytest` checks every key in this list by posting real key events into the app.
 

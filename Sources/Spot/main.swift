@@ -24,12 +24,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             _ = hotkey.register("alt+space")
         }
         NSLog("spot: ready, hotkey \(hotkey.description)")
+
+        let model = SpotModel(engine: engine)
+        model.activeHotkey = hotkey.description
+        model.applyHotkey = { [weak self] spec in
+            guard let self = self else { return spec }
+            if !self.hotkey.register(spec) { _ = self.hotkey.register("alt+space") }
+            return self.hotkey.description
+        }
+        Windows.shared.model = model
+        Windows.shared.onWelcomeDone = { [weak self] in self?.launcher.show() }
+        let testRun = Config.demoDir != nil || args.contains(where: { ["--keytest", "--record-demo", "--demo", "--show"].contains($0) })
+        if args.contains("--welcome") || (!testRun && !UserDefaults.standard.bool(forKey: "didShowWelcome")) {
+            UserDefaults.standard.set(true, forKey: "didShowWelcome")
+            Windows.shared.showWelcome()
+        }
+        if args.contains("--prefs") { Windows.shared.showPreferences() }
         saveTimer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
             self?.engine.queue.async { self?.engine.saveNow() }
-        }
-        // Start at login when installed as an app bundle in an Applications folder.
-        if Bundle.main.bundlePath.contains("/Applications/"), SMAppService.mainApp.status != .enabled {
-            try? SMAppService.mainApp.register()
         }
         if args.contains("--show") { launcher.show() }
         if let i = args.firstIndex(of: "--record-demo"), i + 1 < args.count {
