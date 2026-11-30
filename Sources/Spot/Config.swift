@@ -1,0 +1,72 @@
+import Foundation
+
+/// User configuration, read from ~/.config/spot/config.json (written with defaults on first run).
+struct Config: Codable {
+    /// "auto" uses cmd+space when Spotlight's shortcut is disabled, otherwise alt+space.
+    var hotkey: String = "auto"
+    /// Folders to index. "~" is expanded.
+    var roots: [String] = ["~", "~/Library/Mobile Documents/com~apple~CloudDocs"]
+    /// Full paths never descended into.
+    var excludePaths: [String] = [
+        "~/Library", "~/.Trash",
+        // iCloud Drive mirrors these; they are already indexed via ~/Desktop and ~/Documents.
+        "~/Library/Mobile Documents/com~apple~CloudDocs/Desktop",
+        "~/Library/Mobile Documents/com~apple~CloudDocs/Documents",
+    ]
+    /// Directory names never descended into, anywhere.
+    var excludeNames: [String] = [
+        "node_modules", "bower_components", ".git", ".hg", ".svn", "target", "build", "dist", "out",
+        ".build", "DerivedData", "Pods", "Carthage", ".venv", "venv", "env", "__pycache__",
+        "site-packages", "dist-packages", ".next", ".nuxt", ".cache", ".gradle", ".tox",
+        ".mypy_cache", ".pytest_cache", ".ruff_cache", ".terraform", "vendor", "CMakeFiles",
+        "_build", "deps", ".stack-work", "elm-stuff", ".dart_tool", "zig-cache", ".zig-cache",
+        "zig-out", "Intermediate", "Binaries", "Saved", "obj", ".swiftpm", "_deps",
+        "build-*", "cmake-build-*", "*.egg-info", "bazel-*",
+    ]
+    /// File extensions never indexed.
+    var excludeExtensions: [String] = ["pyc", "pyo", "o", "a", "class", "dylib", "so", "d", "lock", "tmp", "swp"]
+    /// Folder extensions shown as one item and not descended into.
+    var packageExtensions: [String] = [
+        "app", "bundle", "framework", "photoslibrary", "xcarchive", "plugin", "kext", "appex",
+        "musiclibrary", "logicx", "band", "sparsebundle", "xcassets", "lproj", "xcodeproj",
+        "xcworkspace", "playground", "rtfd", "pages", "numbers", "key", "mlmodelc", "dsym",
+        "docarchive", "imovielibrary", "fcpbundle", "tvlibrary", "lrdata", "sketch", "scnassets", "xcresult", "nib", "storyboardc", "car",
+    ]
+    var includeHidden: Bool = false
+    /// Start a query with this to search file contents with ripgrep.
+    var contentPrefix: String = "'"
+    /// Extra names for apps, e.g. {"term": "Terminal"}.
+    var aliases: [String: String] = [:]
+    /// "glass" (macOS 26 Liquid Glass) or "solid".
+    var style: String = "glass"
+
+    static let dir = (NSHomeDirectory() as NSString).appendingPathComponent(".config/spot")
+    static let path = (dir as NSString).appendingPathComponent("config.json")
+
+    static func load() -> Config {
+        if let data = FileManager.default.contents(atPath: path) {
+            do { return try JSONDecoder().decode(Config.self, from: data) }
+            catch { NSLog("spot: bad config, using defaults: \(error)") }
+        } else {
+            try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+            let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+            if let data = try? enc.encode(Config()) { FileManager.default.createFile(atPath: path, contents: data) }
+        }
+        return Config()
+    }
+
+    /// Changes to these invalidate a saved index.
+    var indexFingerprint: String {
+        let parts: [[String]] = [roots, excludePaths, excludeNames, excludeExtensions, packageExtensions, [includeHidden ? "h" : "-"]]
+        return parts.map { $0.joined(separator: ",") }.joined(separator: "|")
+    }
+}
+
+func expandTilde(_ p: String) -> String { (p as NSString).expandingTildeInPath }
+
+func abbreviateHome(_ p: String) -> String {
+    let home = NSHomeDirectory()
+    if p == home { return "~" }
+    if p.hasPrefix(home + "/") { return "~" + p.dropFirst(home.count) }
+    return p
+}
