@@ -52,6 +52,7 @@ struct Config: Codable {
             var c = Config()
             c.roots = [d]
             c.excludePaths = []
+            if let st = ProcessInfo.processInfo.environment["SPOT_STYLE"] { c.style = st }
             return c
         }
         if let data = FileManager.default.contents(atPath: path) {

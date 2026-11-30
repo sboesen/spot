@@ -118,7 +118,7 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate, QLPreview
     init(engine: Engine) {
         self.engine = engine
         panel = LauncherPanel(contentRect: NSRect(x: 0, y: 0, width: Self.width, height: Self.barHeight),
-                              styleMask: [.borderless, .nonactivatingPanel, .fullSizeContentView],
+                              styleMask: [.borderless, .nonactivatingPanel],
                               backing: .buffered, defer: false)
         super.init()
         panel.isFloatingPanel = true
@@ -160,7 +160,18 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate, QLPreview
         }
         backdrop.frame = NSRect(x: 0, y: 0, width: Self.width, height: Self.barHeight)
         backdrop.autoresizingMask = [.width, .height]
-        panel.contentView = backdrop
+        // The glass sits inside a fully transparent container. As the window's own content view
+        // it drew a square edge (and a square shadow) outside its rounded corners.
+        let container = NSView(frame: backdrop.frame)
+        container.wantsLayer = true
+        container.layer?.backgroundColor = NSColor.clear.cgColor
+        // Clip to the rounded shape: Liquid Glass otherwise paints a square rim at the window edge.
+        container.layer?.cornerRadius = radius
+        container.layer?.cornerCurve = .continuous
+        container.layer?.masksToBounds = true
+        container.autoresizingMask = [.width, .height]
+        container.addSubview(backdrop)
+        panel.contentView = container
 
         glyph.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(pointSize: 19, weight: .regular))
@@ -220,7 +231,11 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate, QLPreview
         show()
         field.stringValue = query
         refresh()
-        print("window \(panel.windowNumber)"); fflush(stdout)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [self] in
+            let f = panel.frame, sh = (panel.screen ?? NSScreen.main!).frame
+            // Screen rect in top-left coordinates, for `screencapture -R`.
+            print("window \(panel.windowNumber) rect \(Int(f.minX)),\(Int(sh.maxY - f.maxY)),\(Int(f.width)),\(Int(f.height))"); fflush(stdout)
+        }
     }
 
     func hide() {
@@ -246,6 +261,7 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate, QLPreview
         let n = min(items.count, Self.maxRows)
         let h = Self.barHeight + (n > 0 ? CGFloat(n) * Self.rowHeight + 12 : 0)
         panel.setFrame(NSRect(x: topLeft.x, y: topLeft.y - h, width: Self.width, height: h), display: true)
+        panel.invalidateShadow() // shadow follows the rounded shape, not the square frame
         divider.isHidden = n == 0
     }
 
@@ -317,6 +333,12 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate, QLPreview
     var selectedIndex: Int { selected }
     var resultTitles: [String] { items.map(\.title) }
     var queryText: String { field.stringValue }
+    /// Sets the query as if typed (caret at the end), for the demo recorder.
+    func setQuery(_ q: String) {
+        field.stringValue = q
+        field.currentEditor()?.selectedRange = NSRange(location: (q as NSString).length, length: 0)
+        refresh()
+    }
     func field_deselect() {
         if let ed = field.currentEditor() { ed.selectedRange = NSRange(location: (field.stringValue as NSString).length, length: 0) }
     }

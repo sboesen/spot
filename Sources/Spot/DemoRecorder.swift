@@ -32,13 +32,36 @@ final class DemoRecorder {
 
     private var panel: NSWindow { NSApp.windows.first { $0 is LauncherPanel }! }
 
+    /// Plain window behind the launcher. Glass renders against whatever is behind it, and a
+    /// window-only capture has nothing behind it (it comes out as a grey square); capturing this
+    /// screen region instead shows the real look, and nothing else from the desktop.
+    static let backdropColor = NSColor(calibratedRed: 0.96, green: 0.96, blue: 0.97, alpha: 1)
+    private var backdrop: NSWindow?
+    private var region = CGRect.zero   // top-left screen coordinates, for screencapture -R
+
+    private func placeBackdrop() {
+        let f = panel.frame
+        let screen = panel.screen ?? NSScreen.main!
+        let maxH = Launcher.barHeight + CGFloat(Launcher.maxRows) * Launcher.rowHeight + 12
+        let margin: CGFloat = 36
+        let rect = NSRect(x: f.minX - margin, y: f.maxY + margin - maxH - 2 * margin, width: f.width + 2 * margin, height: maxH + 2 * margin)
+        let w = NSWindow(contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false)
+        w.backgroundColor = Self.backdropColor
+        w.level = NSWindow.Level(rawValue: panel.level.rawValue - 1)
+        w.ignoresMouseEvents = true
+        w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        w.orderFront(nil)
+        backdrop = w
+        region = CGRect(x: rect.minX, y: screen.frame.maxY - rect.maxY, width: rect.width, height: rect.height)
+    }
+
     private func capture() -> CGImage? {
         // A fresh file per frame: CGImageSource decodes lazily, so reusing one path would
         // leave every earlier frame showing the last capture.
         let path = tmp + "/f\(frames.count)-\(UUID().uuidString).png"
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-        p.arguments = ["-x", "-l\(panel.windowNumber)", path]
+        p.arguments = ["-x", "-R\(Int(region.minX)),\(Int(region.minY)),\(Int(region.width)),\(Int(region.height))", path]
         try? p.run(); p.waitUntilExit()
         guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil) else { return nil }
         return CGImageSourceCreateImageAtIndex(src, 0, nil)
@@ -59,12 +82,19 @@ final class DemoRecorder {
         launcher.stayOpen = true
         launcher.onAction = { _, _ in }
         launcher.show()
+        placeBackdrop()
+        panel.orderFrontRegardless()
         step(after: 0.6) {}
         grab(0.8)
         for scene in scenes {
-            step(after: 0) { [self] in keys.post("a", 0, .command); keys.post("\u{7f}", 51) } // ⌘A, ⌫
+            // Text is set directly rather than posted as keys: a recording shouldn't depend on
+            // keyboard focus (the key handling itself is covered by --keytest).
+            step(after: 0) { [self] in launcher.setQuery("") }
+            var typed = ""
             for c in scene.query {
-                step(after: 0.12) { [self] in keys.post(String(c), KeyTest.codes[c] ?? 0) }
+                typed.append(c)
+                let q = typed
+                step(after: 0.12) { [self] in launcher.setQuery(q) }
                 step(after: 0.12) {}
                 grab(0.07)
             }
@@ -93,24 +123,19 @@ final class DemoRecorder {
         CGImageDestinationFinalize(d)
     }
 
-    /// Every frame on one fixed canvas (the window grows as results appear), on a soft backdrop.
+    /// Frames are already complete scenes (backdrop included); just scale them down.
     private func writeGIF(to path: String) {
         let scale = 0.5
-        let w = Int(Double(frames.map { $0.0.width }.max() ?? 0) * scale) + 40
-        let h = Int(Double(frames.map { $0.0.height }.max() ?? 0) * scale) + 40
+        guard let first = frames.first?.0 else { return }
+        let w = Int(Double(first.width) * scale), h = Int(Double(first.height) * scale)
         guard let dest = CGImageDestinationCreateWithURL(URL(fileURLWithPath: path) as CFURL, UTType.gif.identifier as CFString, frames.count, nil) else { return }
         CGImageDestinationSetProperties(dest, [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: 0]] as CFDictionary)
         let space = CGColorSpaceCreateDeviceRGB()
-        let gradient = CGGradient(colorsSpace: space, colors: [
-            CGColor(red: 0.80, green: 0.86, blue: 0.95, alpha: 1), CGColor(red: 0.90, green: 0.85, blue: 0.94, alpha: 1)] as CFArray, locations: [0, 1])!
         for (img, delay) in frames {
             let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: space,
                                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
-            ctx.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: w, y: h), options: [])
             ctx.interpolationQuality = .high
-            let fw = Double(img.width) * scale, fh = Double(img.height) * scale
-            // Top-aligned, horizontally centred (CoreGraphics' origin is bottom-left).
-            ctx.draw(img, in: CGRect(x: (Double(w) - fw) / 2, y: Double(h) - 20 - fh, width: fw, height: fh))
+            ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
             guard let frame = ctx.makeImage() else { continue }
             CGImageDestinationAddImage(dest, frame, [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: delay]] as CFDictionary)
         }
