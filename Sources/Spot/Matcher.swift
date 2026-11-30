@@ -146,11 +146,11 @@ enum Matcher {
     }
 
     /// Typo-tolerant match: the query appears somewhere in the name with at most 1 edit
-    /// (4–7 letters) or 2 edits (8+): a wrong, missing, extra or swapped letter.
+    /// (5–7 letters) or 2 edits (8+): a wrong, missing, extra or swapped letter.
     /// Always scores below exact and in-order fuzzy matches.
     static func typo(_ q: UnsafeBufferPointer<UInt8>, _ t: UnsafePointer<UInt8>, _ n: Int) -> Int32 {
         let m = q.count
-        let maxD: Int32 = m >= 8 ? 2 : m >= 4 ? 1 : 0
+        let maxD: Int32 = m >= 8 ? 2 : m >= 5 ? 1 : 0
         if maxD == 0 || n + Int(maxD) < m || m > 64 || n == 0 { return -1 }
         let w = n + 1
         return withUnsafeTemporaryAllocation(of: Int32.self, capacity: 3 * w) { buf -> Int32 in

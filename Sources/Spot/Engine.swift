@@ -102,7 +102,7 @@ final class Learning {
     private let file: String
 
     init() {
-        let dir = expandTilde("~/Library/Application Support/Spot")
+        let dir = Config.demoDir.map { $0 + "/.spot" } ?? expandTilde("~/Library/Application Support/Spot")
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         file = dir + "/learning.json"
         if let d = FileManager.default.contents(atPath: file),
@@ -282,7 +282,7 @@ final class Engine {
     }
     var onIndexChange: ((String) -> Void)?
 
-    static let snapshotPath = expandTilde("~/Library/Caches/me.boesen.spot/index.bin")
+    static let snapshotPath = Config.demoDir.map { $0 + "/.spot/index.bin" } ?? expandTilde("~/Library/Caches/me.boesen.spot/index.bin")
 
     init(config: Config) { self.config = config }
 
@@ -491,11 +491,15 @@ final class Engine {
         let minSetting: Int32 = whole.bytes.count == 1 ? 900 : whole.bytes.count == 2 ? 740 : 300
         for e in settings {
             var s = e.keys.map { Matcher.rank(whole.bytes, $0) }.max() ?? -1
-            if s >= minSetting { s += e.isPane ? 170 : 110 }
+            // Panes may match fuzzily or with a typo; sections ("True Tone") need the words themselves.
+            let floor = e.isPane ? max(minSetting, 400) : max(minSetting, 580)
+            if s >= floor { s += e.isPane ? 170 : 110 }
             else if whole.bytes.count >= 3 {
                 var kw: Int32 = -1
                 for k in e.keywords { kw = max(kw, Matcher.rank(whole.bytes, k)); if kw >= 900 { break } }
-                guard kw >= 740 else { continue }
+                // A whole indexed word or phrase only; a keyword that merely starts with the
+                // query ("cale" → "calendar" under Internet Accounts) is noise.
+                guard kw >= 980 || (text.contains(" ") && kw >= 860) else { continue }
                 // A whole indexed phrase ("Dark Mode" → Appearance) is nearly as good as the title.
                 // A single indexed word ("downloads") stays below a real file or folder of that name.
                 let phrase = text.contains(" ") && kw >= 860
@@ -510,7 +514,7 @@ final class Engine {
 
         // Files.
         var hits = searchFiles(others: parts.dropLast().map(\.bytes), last: last, limit: 60)
-        if hits.count < 5 && parts.count == 1 && last.bytes.count >= 4 {
+        if hits.count < 5 && parts.count == 1 && last.bytes.count >= 5 {
             let seenIds = Set(hits.map(\.id))
             hits += typoFiles(last, limit: 20).filter { !seenIds.contains($0.id) }
         }

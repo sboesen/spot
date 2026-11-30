@@ -2,6 +2,14 @@
 
 A fast, minimal launcher for macOS. Apps come first, then System Settings, then files. No web results, sports scores or contacts.
 
+![Spot finding apps, settings, misspelled names, files by folder, and doing arithmetic](docs/demo.gif)
+
+## Why
+
+Spotlight mixes many kinds of results, so the app you want can sit below settings toggles, contacts or sports scores. Spot keeps a strict order: a matching app comes first, then System Settings, then your files.
+
+![The query “cale” in Spotlight and in Spot. Spotlight lists a Privacy & Security setting first, then Calendar, then a football player. Spot lists the Calendar app first, then calendar files and folders.](docs/spotlight-vs-spot.png)
+
 ## Build and run
 
     ./build.sh                 # → build/Spot.app (signed with your Apple Development identity)
@@ -32,7 +40,7 @@ Type `quit spot` to quit, or `rebuild` to re-index from scratch.
 - `cale` → Calendar. Apps get a large bonus; a fuzzy match only counts if its letter runs start on word boundaries.
 - `vsc` → Visual Studio Code (word initials).
 - `pref` → System Settings. `wifi`, `battery`, `true tone`, `dark mode` → the matching Settings pane or section, read from the panes' own search index. These always rank below a matching app.
-- Typos are forgiven: `calnedar` → Calendar, `safri` → Safari, `screenshto` → Screenshot. One mistake is allowed for 4–7 letters and two for 8+, and a typo match always ranks below a correctly spelled one.
+- Typos are forgiven: `calnedar` → Calendar, `safri` → Safari, `screenshto` → Screenshot. One mistake is allowed for 5–7 letters and two for 8+, and a typo match always ranks below a correctly spelled one.
 - `tmp spot` → the earlier words must name a parent folder or appear in the file name.
 - `~/Doc/` or `/etc/` → browse a folder.
 - `'some text` → search file contents with ripgrep.
@@ -53,6 +61,10 @@ Type `quit spot` to quit, or `rebuild` to re-index from scratch.
     .build/release/Spot --watch-test     # create/rename/delete files and check live updates
     .build/release/Spot --rebuild
     build/Spot.app/Contents/MacOS/Spot --keytest   # every keyboard shortcut, via real key events
+
+The demo GIF is recorded from a folder of placeholder files, so no real files appear in it:
+
+    SPOT_DEMO_DIR=/path/to/demo-folder build/Spot.app/Contents/MacOS/Spot --record-demo docs
 
 ## License
 

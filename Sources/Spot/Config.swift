@@ -43,7 +43,17 @@ struct Config: Codable {
     static let dir = (NSHomeDirectory() as NSString).appendingPathComponent(".config/spot")
     static let path = (dir as NSString).appendingPathComponent("config.json")
 
+    /// `SPOT_DEMO_DIR=/some/folder`: index only that folder, keep the index and learned picks there,
+    /// and show it as "~". Used to record the README demo without anyone's real files.
+    static let demoDir: String? = ProcessInfo.processInfo.environment["SPOT_DEMO_DIR"].map { ($0 as NSString).standardizingPath }
+
     static func load() -> Config {
+        if let d = demoDir {
+            var c = Config()
+            c.roots = [d]
+            c.excludePaths = []
+            return c
+        }
         if let data = FileManager.default.contents(atPath: path) {
             do { return try JSONDecoder().decode(Config.self, from: data) }
             catch { NSLog("spot: bad config, using defaults: \(error)") }
@@ -65,7 +75,7 @@ struct Config: Codable {
 func expandTilde(_ p: String) -> String { (p as NSString).expandingTildeInPath }
 
 func abbreviateHome(_ p: String) -> String {
-    let home = NSHomeDirectory()
+    let home = Config.demoDir ?? NSHomeDirectory()
     if p == home { return "~" }
     if p.hasPrefix(home + "/") { return "~" + p.dropFirst(home.count) }
     return p

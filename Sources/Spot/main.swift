@@ -17,7 +17,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         engine.start()
         launcher = Launcher(engine: engine)
         hotkey = Hotkey { [weak self] in self?.launcher.toggle() }
-        if !hotkey.register(config.hotkey) {
+        if Config.demoDir != nil || args.contains("--keytest") {
+            // Test and demo runs leave the real Spot's hotkey alone.
+        } else if !hotkey.register(config.hotkey) {
             NSLog("spot: could not register \(config.hotkey); falling back to alt+space")
             _ = hotkey.register("alt+space")
         }
@@ -30,6 +32,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             try? SMAppService.mainApp.register()
         }
         if args.contains("--show") { launcher.show() }
+        if let i = args.firstIndex(of: "--record-demo"), i + 1 < args.count {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { DemoRecorder(launcher: self.launcher, out: args[i + 1]).run() }
+        }
         if args.contains("--keytest") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { KeyTest(launcher: self.launcher).run() }
         }
