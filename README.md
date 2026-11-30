@@ -47,3 +47,7 @@ Type `quit spot` to quit, or `rebuild` to re-index from scratch.
     .build/release/Spot --query "tmp spot"
     .build/release/Spot --watch-test     # create/rename/delete files and check live updates
     .build/release/Spot --rebuild
+
+## License
+
+MIT — see [LICENSE](LICENSE).
