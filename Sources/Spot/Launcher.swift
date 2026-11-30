@@ -1,9 +1,22 @@
 import AppKit
+import Quartz
 import UniformTypeIdentifiers
 
 final class LauncherPanel: NSPanel {
+    weak var launcher: Launcher?
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    // Quick Look (⌘Y) asks the responder chain who supplies the previews.
+    override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool { true }
+    override func beginPreviewPanelControl(_ panel: QLPreviewPanel!) {
+        panel.dataSource = launcher
+        panel.delegate = launcher
+    }
+    override func endPreviewPanelControl(_ panel: QLPreviewPanel!) {
+        panel.dataSource = nil
+        panel.delegate = nil
+    }
 }
 
 /// Field that never shows a focus ring or bezel.
@@ -81,7 +94,7 @@ final class RowView: FlippedView {
 
 // MARK: - Controller
 
-final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
+final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate, QLPreviewPanelDataSource, QLPreviewPanelDelegate {
     let engine: Engine
     let content = ContentSearch()
     private let panel: LauncherPanel
@@ -118,6 +131,7 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         panel.isMovableByWindowBackground = false
         panel.animationBehavior = .none
         panel.delegate = self
+        panel.launcher = self
         build()
         engine.onIndexChange = { [weak self] _ in DispatchQueue.main.async { self?.refresh() } }
     }
@@ -210,13 +224,21 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     }
 
     func hide() {
+        if QLPreviewPanel.sharedPreviewPanelExists(), QLPreviewPanel.shared().isVisible { QLPreviewPanel.shared().orderOut(nil) }
         content.cancel()
         panel.orderOut(nil)
         if let m = keyMonitor { NSEvent.removeMonitor(m); keyMonitor = nil }
     }
 
     var stayOpen = false
-    func windowDidResignKey(_ notification: Notification) { if !stayOpen { hide() } }
+    func windowDidResignKey(_ notification: Notification) {
+        if stayOpen { return }
+        // Quick Look takes key focus but belongs to us; anything else means the user moved on.
+        DispatchQueue.main.async { [self] in
+            if let k = NSApp.keyWindow, k === panel || k is QLPreviewPanel { return }
+            hide()
+        }
+    }
 
     private var topLeft = NSPoint.zero
 
@@ -288,6 +310,15 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         guard !items.isEmpty else { return }
         selected = (i + items.count) % min(items.count, Self.maxRows)
         for (k, r) in rows.enumerated() { r.selected = k == selected }
+        if QLPreviewPanel.sharedPreviewPanelExists(), QLPreviewPanel.shared().isVisible { QLPreviewPanel.shared().reloadData() }
+    }
+
+    /// Index of the highlighted row (for tests).
+    var selectedIndex: Int { selected }
+    var resultTitles: [String] { items.map(\.title) }
+    var queryText: String { field.stringValue }
+    func field_deselect() {
+        if let ed = field.currentEditor() { ed.selectedRange = NSRange(location: (field.stringValue as NSString).length, length: 0) }
     }
 
     private func icon(for item: Item) -> NSImage? {
@@ -335,21 +366,73 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         if keyMonitor != nil { return }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
             guard let self = self, e.window === self.panel else { return e }
-            let mods = e.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.capsLock, .numericPad, .function])
-            let ch = e.charactersIgnoringModifiers?.lowercased() ?? ""
-            if mods == .control && (ch == "n" || ch == "j") { self.select(self.selected + 1); return nil }
-            if mods == .control && (ch == "p" || ch == "k") { self.select(self.selected - 1); return nil }
-            if mods == .command {
-                if let d = Int(ch), d >= 1, d <= 9 { self.activate(d - 1); return nil }
-                if e.keyCode == 36 { self.reveal(); return nil }                                 // ⌘↩
-                if ch == "c", self.field.currentEditor()?.selectedRange.length ?? 0 == 0 { self.copyPath(); return nil }
-                if ch == "," { self.openConfig(); return nil }
-                if ch == "w" { self.hide(); return nil }
-            }
-            if mods == .option && e.keyCode == 36 { self.copyPath(); return nil }               // ⌥↩
-            return e
+            return self.handleKey(e) ? nil : e
         }
     }
+
+    /// Launcher shortcuts. Text editing (⌘A/⌘X/⌘V/⌘Z, ⌥⌫, ⌘⌫, ⌘←, ⌃A/⌃E…) is left to the
+    /// text field and the Edit menu. Returns true when the key was handled here.
+    func handleKey(_ e: NSEvent) -> Bool {
+        let mods = e.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.capsLock, .numericPad, .function])
+        let ch = e.charactersIgnoringModifiers?.lowercased() ?? ""
+        let code = Int(e.keyCode)
+        let isReturn = code == 36 || code == 76
+        switch mods {
+        case .control:
+            if ch == "n" || ch == "j" { select(selected + 1); return true }
+            if ch == "p" || ch == "k" { select(selected - 1); return true }
+        case .command:
+            if let d = Int(ch), d >= 1, d <= 9 { activate(d - 1); return true }
+            if isReturn || ch == "r" { reveal(); return true }                        // ⌘↩ / ⌘R reveal in Finder
+            if ch == "o" { activate(selected); return true }                          // ⌘O open
+            if ch == "y" { toggleQuickLook(); return true }                           // ⌘Y Quick Look
+            if code == 126 { select(0); return true }                                 // ⌘↑ first
+            if code == 125 { select(min(items.count, Self.maxRows) - 1); return true } // ⌘↓ last
+            if ch == "c", field.currentEditor()?.selectedRange.length ?? 0 == 0 {     // ⌘C with nothing selected
+                if current(selected) != nil { copyPath(); return true }
+            }
+            if ch == "," { openConfig(); return true }
+            if ch == "w" || ch == "q" || ch == "h" { hide(); return true }            // close, never quit by accident
+        case [.command, .option]:
+            if isReturn || ch == "c" { copyPath(); return true }                      // ⌥⌘C copy path, like Finder
+        case .option:
+            if isReturn { copyPath(); return true }                                   // ⌥↩ copy path
+        case .shift:
+            if isReturn { reveal(); return true }
+        default: break
+        }
+        return false
+    }
+
+    private func toggleQuickLook() {
+        guard let it = current(selected), [.file, .folder, .app, .content].contains(it.kind) else { return }
+        if let rec = onAction { rec("quicklook", it); return }
+        let ql = QLPreviewPanel.shared()!
+        if ql.isVisible { ql.orderOut(nil) } else { ql.makeKeyAndOrderFront(nil) }
+    }
+
+    // QLPreviewPanelDataSource / Delegate
+    func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int { current(selected) == nil ? 0 : 1 }
+    func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> QLPreviewItem! {
+        URL(fileURLWithPath: current(selected)?.path ?? "/") as NSURL
+    }
+    /// Arrow keys and ⌘Y keep working while the preview has focus.
+    func previewPanel(_ panel: QLPreviewPanel!, handle event: NSEvent!) -> Bool {
+        guard event.type == .keyDown else { return false }
+        switch Int(event.keyCode) {
+        case 125: select(selected + 1); return true
+        case 126: select(selected - 1); return true
+        case 36, 76: panel.orderOut(nil); activate(selected); return true
+        case 53: panel.orderOut(nil); panel_refocus(); return true
+        default:
+            if handleKey(event) { return true }
+            return false
+        }
+    }
+    private func panel_refocus() { panel.makeKeyAndOrderFront(nil); panel.makeFirstResponder(field) }
+
+    /// Tests set this to record actions instead of opening things.
+    var onAction: ((String, Item) -> Void)?
 
     @objc private func rowClicked(_ g: NSClickGestureRecognizer) {
         if let r = g.view as? RowView, let i = rows.firstIndex(of: r) { activate(i) }
@@ -359,6 +442,7 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
 
     private func activate(_ i: Int) {
         guard let it = current(i) else { return }
+        if let rec = onAction { rec("open", it); return }
         let q = field.stringValue
         switch it.kind {
         case .calc:
@@ -398,12 +482,14 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
 
     private func reveal() {
         guard let it = current(selected), [.file, .folder, .app, .content].contains(it.kind) else { return }
+        if let rec = onAction { rec("reveal", it); return }
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: it.path)])
         hide()
     }
 
     private func copyPath() {
         guard let it = current(selected) else { return }
+        if let rec = onAction { rec("copy", it); return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(it.path, forType: .string)
         hide()

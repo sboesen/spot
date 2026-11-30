@@ -11,14 +11,19 @@ A fast, minimal launcher for macOS. Apps come first, then System Settings, then 
 
 | Key | Action |
 |---|---|
-| ↩ | Open |
-| ⌘↩ | Reveal in Finder |
-| ⌥↩ or ⌘C | Copy path |
+| ↩ or ⌘O | Open |
 | ⌘1–9 | Open the nth result |
+| ⌘↩, ⇧↩ or ⌘R | Reveal in Finder |
+| ⌘Y | Quick Look (arrows keep moving through results) |
+| ⌥↩, ⌥⌘C, or ⌘C with no text selected | Copy path |
 | Tab | Browse into the folder (`~/Documents/`) |
-| ↑↓, ⌃N/⌃P | Move |
+| ↑↓, ⌃N/⌃P, ⌃J/⌃K | Move |
+| ⌘↑ / ⌘↓ | First / last result |
 | Esc | Clear, then close |
+| ⌘W, ⌘Q, ⌘H | Close (Spot keeps running) |
 | ⌘, | Edit config |
+
+The search field has the usual text keys: ⌘A, ⌘C, ⌘X, ⌘V, ⌘Z, ⇧⌘Z, ⌥⌫, ⌘⌫, ⌘←/→, ⌥←/→, ⌃A/⌃E. `Spot --keytest` checks every key in this list by posting real key events into the app.
 
 Type `quit spot` to quit, or `rebuild` to re-index from scratch.
 
@@ -47,6 +52,7 @@ Type `quit spot` to quit, or `rebuild` to re-index from scratch.
     .build/release/Spot --query "tmp spot"
     .build/release/Spot --watch-test     # create/rename/delete files and check live updates
     .build/release/Spot --rebuild
+    build/Spot.app/Contents/MacOS/Spot --keytest   # every keyboard shortcut, via real key events
 
 ## License
 

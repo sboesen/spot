@@ -11,6 +11,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var saveTimer: Timer?
 
     func applicationDidFinishLaunching(_ n: Notification) {
+        installEditMenu()
         let config = Config.load()
         engine = Engine(config: config)
         engine.start()
@@ -29,10 +30,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             try? SMAppService.mainApp.register()
         }
         if args.contains("--show") { launcher.show() }
+        if args.contains("--keytest") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { KeyTest(launcher: self.launcher).run() }
+        }
         if let i = args.firstIndex(of: "--demo"), i + 1 < args.count {
             launcher.stayOpen = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self.launcher.demo(args[i + 1]) }
         }
+    }
+
+    /// Spot never shows a menu bar, but ⌘A/⌘C/⌘V/⌘X/⌘Z in the search field are routed
+    /// through the main menu's key equivalents, so it needs an (invisible) Edit menu.
+    private func installEditMenu() {
+        let main = NSMenu()
+        let editItem = NSMenuItem()
+        main.addItem(editItem)
+        let edit = NSMenu(title: "Edit")
+        edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        let redo = edit.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "z")
+        redo.keyEquivalentModifierMask = [.command, .shift]
+        edit.addItem(.separator())
+        edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = edit
+        NSApp.mainMenu = main
     }
 
     /// Opening the app again (Finder, `open -a Spot`) shows the launcher.
