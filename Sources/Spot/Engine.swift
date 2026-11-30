@@ -49,12 +49,15 @@ enum AppCatalog {
         "~/Applications", "/System/Library/CoreServices/Applications",
     ]
     static let extras = ["/System/Library/CoreServices/Finder.app"]
+    /// Apps that only open Spotlight (macOS 26's "Apps" is Spotlight's app grid).
+    static let hidden: Set<String> = ["/System/Applications/Apps.app"]
 
     static func scan(aliases: [String: String]) -> [AppEntry] {
         let fm = FileManager.default
         var seen = Set<String>()
         var paths: [String] = []
         func add(_ p: String) {
+            if hidden.contains(p) { return }
             let r = (p as NSString).resolvingSymlinksInPath
             if seen.insert(r).inserted { paths.append(p) }
         }
@@ -523,7 +526,7 @@ final class Engine {
         }
 
         // Learned picks that the index ranked too low (or doesn't contain).
-        for (path, bonus) in learned where !seen.contains(path) {
+        for (path, bonus) in learned where !seen.contains(path) && !AppCatalog.hidden.contains(path) {
             var isDir: ObjCBool = false
             guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir) else { continue }
             let name = (path as NSString).lastPathComponent
