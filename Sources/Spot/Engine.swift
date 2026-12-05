@@ -13,6 +13,62 @@ struct Item {
 
 struct Hit { var id: Int32; var score: Int32 }
 
+/// The entries that matched a query, one bit per entry (190 KB for 1.5M entries, however many matched).
+/// The next keystroke only needs to look at these. Entries are addressed by rank (the n-th match), so
+/// the work splits into the same slices as a plain list of ids would.
+struct MatchSet {
+    let words: [UInt64]
+    private let before: [UInt32]   // set bits in all words ahead of word w
+    let count: Int
+
+    init(words: [UInt64]) {
+        self.words = words
+        var b = [UInt32](repeating: 0, count: words.count + 1)
+        var n: UInt32 = 0
+        for (w, x) in words.enumerated() { b[w] = n; n &+= UInt32(x.nonzeroBitCount) }
+        b[words.count] = n
+        before = b
+        count = Int(n)
+    }
+
+    /// Walks the matches from rank `lo` upward without materializing them.
+    struct Cursor {
+        private let words: UnsafePointer<UInt64>
+        private var w: Int
+        private var x: UInt64
+        fileprivate init(words: UnsafePointer<UInt64>, word: Int, bits: UInt64, skip: Int) {
+            self.words = words; w = word; x = bits
+            for _ in 0..<skip { x &= x &- 1 }
+        }
+        /// The next matching id. The caller must not ask for more than the set holds.
+        @inline(__always) mutating func next() -> Int {
+            while x == 0 { w += 1; x = words[w] }
+            let id = w * 64 + x.trailingZeroBitCount
+            x &= x &- 1
+            return id
+        }
+    }
+
+    /// A cursor at the match ranked `lo`; `words` must be the buffer of `self.words`, kept alive by the caller.
+    func cursor(at lo: Int, words ptr: UnsafePointer<UInt64>) -> Cursor {
+        var a = 0, b = words.count - 1          // last word whose predecessors hold at most `lo` matches
+        while a < b {
+            let m = (a + b + 1) / 2
+            if Int(before[m]) <= lo { a = m } else { b = m - 1 }
+        }
+        return Cursor(words: ptr, word: a, bits: words[a], skip: lo - Int(before[a]))
+    }
+
+    /// The ids ranked `lo..<hi`, ascending (for tests).
+    func ids(from lo: Int, to hi: Int) -> [Int32] {
+        guard hi > lo else { return [] }
+        return words.withUnsafeBufferPointer { wb in
+            var c = cursor(at: lo, words: wb.baseAddress!)
+            return (lo..<hi).map { _ in Int32(c.next()) }
+        }
+    }
+}
+
 /// Fixed-size "best K" buffer; cheap because almost everything scores below the current floor.
 struct TopK {
     let k: Int
@@ -229,65 +285,103 @@ enum Calc {
 final class Engine {
     let queue = DispatchQueue(label: "spot.engine", qos: .userInteractive)
     private(set) var config: Config
-    private var index = FileIndex()
+    private var index = FileIndex.empty()
     private var apps: [AppEntry] = []
     private var settings: [SettingEntry] = []
     let learning = Learning()
     private var stream: FSEventStreamRef?
     private var dirty = false
     private var rebuilding = false
-    private var cache: (gen: Int, others: [[UInt8]], last: [UInt8], ids: [Int32])?
+    private var lockFD: Int32 = -1
+    private var cache: (gen: Int, others: [[UInt8]], last: [UInt8], set: MatchSet)?
     private var folderTables: [[UInt8]: (gen: Int, table: [UInt8])] = [:]
 
-    /// For a word, one byte per entry: 2 if a parent folder's name has the word at a word start,
-    /// 1 if anywhere, 0 if not. One linear pass (parents come before children), then O(1) lookups.
+    /// Folders only, numbered in id order, so a per-word table needs one byte per folder (120k) rather than
+    /// one per entry (1.5M). `ordinal(of:)` turns a folder's entry id into its number.
+    private struct DirRank {
+        let bits: [UInt64]
+        let before: [UInt32]
+        let ids: [Int32]
+        init(_ idx: FileIndex) {
+            let n = idx.count
+            var bits = [UInt64](repeating: 0, count: (n + 63) / 64 + 1)
+            var ids: [Int32] = []
+            let flags = idx.flags.ptr
+            for i in 0..<n where flags[i] & EntryFlag.dir != 0 { bits[i >> 6] |= 1 << UInt64(i & 63); ids.append(Int32(i)) }
+            var before = [UInt32](repeating: 0, count: bits.count)
+            var c: UInt32 = 0
+            for (w, x) in bits.enumerated() { before[w] = c; c &+= UInt32(x.nonzeroBitCount) }
+            self.bits = bits; self.before = before; self.ids = ids
+        }
+    }
+    private var dirRank: (gen: Int, rank: DirRank)?
+
+    private func rank(_ idx: FileIndex) -> DirRank {
+        if let r = dirRank, r.gen == idx.generation { return r.rank }
+        let r = DirRank(idx)
+        dirRank = (idx.generation, r)
+        return r
+    }
+
+    /// For a word, one byte per folder: 2 if the folder's name or a parent's has the word at a word start,
+    /// 1 if anywhere, 0 if not. One linear pass over folders (parents come before children), then O(1) lookups.
     private func folderTable(_ tok: [UInt8]) -> [UInt8] {
         let idx = index
         if let c = folderTables[tok], c.gen == idx.generation { return c.table }
-        let n = idx.count
+        let r = rank(idx)
+        let n = r.ids.count
         var table = [UInt8](repeating: 0, count: n)
         let m = tok.count
-        let low = idx.low.withUnsafeBufferPointer { $0.baseAddress! }
-        let lowOff = idx.lowOff.withUnsafeBufferPointer { $0.baseAddress! }
-        let lowLen = idx.lowLen.withUnsafeBufferPointer { $0.baseAddress! }
-        let flags = idx.flags.withUnsafeBufferPointer { $0.baseAddress! }
-        let parent = idx.parent.withUnsafeBufferPointer { $0.baseAddress! }
+        let low = UnsafePointer(idx.low.ptr)
+        let lowOff = UnsafePointer(idx.lowOff.ptr)
+        let lowLen = UnsafePointer(idx.lowLen.ptr)
+        let flags = UnsafePointer(idx.flags.ptr)
+        let parent = UnsafePointer(idx.parent.ptr)
         tok.withUnsafeBufferPointer { q in
-            table.withUnsafeMutableBufferPointer { tb in
-                let out = tb.baseAddress!
-                // Pass 1 (parallel): does each folder's own name contain the word?
-                let chunks = 64
-                DispatchQueue.concurrentPerform(iterations: chunks) { c in
-                    for i in (n * c / chunks)..<(n * (c + 1) / chunks) {
-                        let f = flags[i]
-                        if f & EntryFlag.dir == 0 || f & EntryFlag.root != 0 { continue }
-                        let t = low + Int(lowOff[i]), len = Int(lowLen[i])
-                        var k = 0
-                        var v: UInt8 = 0
-                        while k + m <= len {
-                            if t[k] == q[0] && memcmp(t + k, q.baseAddress!, m) == 0 {
-                                if Matcher.boundary(t, nil, k) { v = 2; break }
-                                v = 1
+            r.ids.withUnsafeBufferPointer { ids in
+                table.withUnsafeMutableBufferPointer { tb in
+                    let out = tb.baseAddress!
+                    // Pass 1 (parallel): does each folder's own name contain the word?
+                    let chunks = max(1, min(64, n / 2048))
+                    DispatchQueue.concurrentPerform(iterations: chunks) { c in
+                        for d in (n * c / chunks)..<(n * (c + 1) / chunks) {
+                            let i = Int(ids[d])
+                            if flags[i] & EntryFlag.root != 0 { continue }
+                            let t = low + Int(lowOff[i]), len = Int(lowLen[i])
+                            var k = 0
+                            var v: UInt8 = 0
+                            while k + m <= len {
+                                if t[k] == q[0] && memcmp(t + k, q.baseAddress!, m) == 0 {
+                                    if Matcher.boundary(t, nil, k) { v = 2; break }
+                                    v = 1
+                                }
+                                k += 1
                             }
-                            k += 1
+                            out[d] = v
                         }
-                        out[i] = v
                     }
-                }
-                // Pass 2: inherit from parents (parents always come first).
-                for i in 0..<n {
-                    let p = parent[i]
-                    if p >= 0 { let pv = out[Int(p)]; if pv > out[i] { out[i] = pv } }
+                    // Pass 2: inherit from the parent folder (parents always come first).
+                    for d in 0..<n {
+                        let p = Int(parent[Int(ids[d])])
+                        if p >= 0 {
+                            let pd = Int(r.before[p >> 6]) + (r.bits[p >> 6] & ((1 << UInt64(p & 63)) &- 1)).nonzeroBitCount
+                            if out[pd] > out[d] { out[d] = out[pd] }
+                        }
+                    }
                 }
             }
         }
-        if folderTables.count > 16 { folderTables.removeAll() }
+        if folderTables.count >= 4 { folderTables.removeAll() }  // a few words at most are in play at once
         folderTables[tok] = (idx.generation, table)
         return table
     }
     var onIndexChange: ((String) -> Void)?
 
-    static let snapshotPath = Config.demoDir.map { $0 + "/.spot/index.bin" } ?? expandTilde("~/Library/Caches/me.boesen.spot/index.bin")
+    /// Folder holding the index columns (one mapped file each). The older single-file snapshot was `index.bin`.
+    static let snapshotPath = ProcessInfo.processInfo.environment["SPOT_INDEX_DIR"]
+        ?? Config.demoDir.map { $0 + "/.spot/index.v4" } ?? expandTilde("~/Library/Caches/me.boesen.spot/index.v4")
+    static let legacySnapshotPath = (snapshotPath as NSString).deletingLastPathComponent + "/index.bin"
+    private static var scratchPath: String { snapshotPath + ".new" }
 
     /// The window style the launcher was built with (a style change needs a restart).
     let startupStyle: String
@@ -313,13 +407,31 @@ final class Engine {
         settings = SettingsCatalog.scan()
     }
 
+    /// The index is edited in place by whoever owns this lock (the running app). Anyone else, such as
+    /// `Spot --query` in a terminal, gets a read-only view and must not touch the files.
+    private var isWriter: Bool {
+        if lockFD >= 0 { return true }
+        try? FileManager.default.createDirectory(atPath: (Self.snapshotPath as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        let fd = open(Self.snapshotPath + ".lock", O_RDWR | O_CREAT | O_CLOEXEC, 0o644)
+        guard fd >= 0 else { return true }
+        if flock(fd, LOCK_EX | LOCK_NB) != 0 { close(fd); return false }
+        lockFD = fd
+        return true
+    }
+
+    /// Whether this process may change the index (see `isWriter`).
+    var ownsIndex: Bool { queue.sync { isWriter } }
+
     func start(log: Bool = false) {
         queue.sync {
             loadApps()
+            let writer = isWriter
             let t0 = CFAbsoluteTimeGetCurrent()
             if let idx = FileIndex.load(from: Self.snapshotPath, fingerprint: config.indexFingerprint) {
                 index = idx
-                if log { print(String(format: "loaded %d entries in %.0f ms", idx.count, (CFAbsoluteTimeGetCurrent() - t0) * 1000)) }
+                queue.async { idx.prefault() }
+                if log { print(String(format: "loaded %d entries in %.0f ms%@", idx.count, (CFAbsoluteTimeGetCurrent() - t0) * 1000, writer ? "" : " (read-only: another Spot owns the index)")) }
+                guard writer else { return }
                 let age = Date().timeIntervalSince1970 - idx.builtAt
                 startWatching(since: idx.lastEventId)
                 if age > 7 * 86400 { rebuild() }
@@ -331,21 +443,26 @@ final class Engine {
 
     /// Full walk on a background thread; the old index keeps serving until it is swapped in.
     func rebuild(blocking: Bool = false) {
-        guard !rebuilding else { return }
+        guard !rebuilding, isWriter else { return }
         rebuilding = true
         let cfg = config
         let work = { [self] in
             let t0 = CFAbsoluteTimeGetCurrent()
-            let fresh = FileIndex.build(config: cfg)
+            // Written straight into mapped files and saved here, so even a full rebuild stays out of memory.
+            let built = FileIndex.build(config: cfg, into: Self.scratchPath)
             let dt = CFAbsoluteTimeGetCurrent() - t0
-            NSLog("spot: indexed %d entries in %.1f s", fresh.count, dt)
             let swap = { [self] in
+                guard let fresh = built, (try? fresh.install(at: Self.snapshotPath)) != nil else {
+                    NSLog("spot: indexing failed (disk full?); keeping the old index")
+                    rebuilding = false
+                    return
+                }
+                NSLog("spot: indexed %d entries in %.1f s", fresh.count, dt)
                 index = fresh
-                cache = nil
+                reset()
                 rebuilding = false
-                dirty = true
+                dirty = false
                 startWatching(since: fresh.lastEventId)
-                saveNow()
                 onIndexChange?("\(fresh.count) files indexed in \(String(format: "%.1f", dt)) s")
             }
             if blocking { swap() } else { queue.async(execute: swap) }
@@ -353,11 +470,41 @@ final class Engine {
         if blocking { work() } else { Thread { work() }.start() }
     }
 
+    /// Drops the search caches (they describe one particular index).
+    private func reset() { cache = nil; folderTables.removeAll(); dirRank = nil }
+
     func saveNow() {
-        guard dirty else { return }
-        if index.deadCount > index.count / 20 { index = index.compacted(); cache = nil }
-        do { try index.save(to: Self.snapshotPath, fingerprint: config.indexFingerprint); dirty = false }
+        guard dirty, lockFD >= 0 else { return }
+        let fp = config.indexFingerprint
+        // (Not while a rebuild is writing into the same scratch folder.)
+        if !rebuilding, index.deadCount > index.count / 20, let c = index.compacted(into: Self.scratchPath),
+           (try? c.save(fingerprint: fp)) != nil, (try? c.install(at: Self.snapshotPath)) != nil {
+            index = c
+            reset()
+        }
+        do { try index.save(fingerprint: fp); dirty = false }
         catch { NSLog("spot: save failed: \(error)") }
+    }
+
+    private var trimWork: DispatchWorkItem?
+
+    /// The launcher opened: cancel any pending trim and map the index back in before the first keystroke.
+    func launcherShown() {
+        queue.async { [self] in
+            trimWork?.cancel(); trimWork = nil
+            index.prefault()
+        }
+    }
+
+    /// The launcher closed: after a quiet spell, drop the search caches and unmap the index so an idle
+    /// Spot holds almost nothing. The files stay in the page cache, so reopening costs a couple of ms.
+    func launcherHidden(after delay: TimeInterval = 20) {
+        queue.async { [self] in
+            trimWork?.cancel()
+            let w = DispatchWorkItem { [self] in reset(); index.release(); trimWork = nil }
+            trimWork = w
+            queue.asyncAfter(deadline: .now() + delay, execute: w)
+        }
     }
 
     func reloadConfig() {
@@ -405,7 +552,7 @@ final class Engine {
                 appsChanged = true
             }
             let recursive = f & (kFSEventStreamEventFlagMustScanSubDirs) != 0
-            if let id = index.dirIds[p] {
+            if let id = index.dirId(p) {
                 let r = recursive || (dirs[id]?.1 ?? false)
                 dirs[id] = (p, r)
             }
@@ -431,7 +578,7 @@ final class Engine {
         defer { buf.deallocate() }
         func kill(_ id: Int32) {
             if idx.flags[Int(id)] & EntryFlag.dead != 0 { return }
-            if idx.flags[Int(id)] & EntryFlag.dir != 0 { idx.dirIds.removeValue(forKey: idx.path(id)) }
+            if idx.flags[Int(id)] & EntryFlag.dir != 0 { idx.removeDir(id) }
             idx.flags[Int(id)] |= EntryFlag.dead
             idx.deadCount += 1
             firstDead = min(firstDead, id)
@@ -459,7 +606,7 @@ final class Engine {
                     kill(id)
                 }
                 let id = Array(name.utf8).withUnsafeBufferPointer { idx.append(name: $0, parent: dirId, flags: f, mtime: mt) }
-                if let dp = dp { idx.dirIds[dp] = id; toWalk.append((dp, id)) }
+                if let dp = dp { idx.addDir(dp, id); toWalk.append((dp, id)) }
             }
             existing.values.forEach(kill)
         }
@@ -586,14 +733,17 @@ final class Engine {
     func searchFiles(others: [[UInt8]], last: Token, limit: Int) -> [Hit] {
         let idx = index
         guard idx.count > 0 else { return [] }
-        var source: [Int32]? = nil
+        var source: MatchSet? = nil
         if let c = cache, c.gen == idx.generation, c.others == others, !c.last.isEmpty, last.bytes.starts(with: c.last) {
-            source = c.ids
+            source = c.set
         }
         let total = source?.count ?? idx.count
         let chunks = max(1, min(128, total / 8192))
         var tops = [TopK](repeating: TopK(limit), count: chunks)
-        var matched = [[Int32]](repeating: [], count: chunks)
+        // Matches are recorded as bits. A chunk writes the words it owns outright and reports its first and
+        // last word, which a neighbour may share, to be merged afterwards.
+        var words = [UInt64](repeating: 0, count: (idx.count + 63) / 64 + 1)
+        var edges = [(head: Int, headBits: UInt64, tail: Int, tailBits: UInt64)](repeating: (-1, 0, -1, 0), count: chunks)
         let now = UInt32(Date().timeIntervalSince1970)
         let q = last.bytes
         let qmask = last.mask
@@ -601,42 +751,57 @@ final class Engine {
         let othersTok = others
         let tableArrays = others.map(folderTable)
         let tables = tableArrays.map { $0.withUnsafeBufferPointer { $0.baseAddress! } }
+        let dirs = others.isEmpty ? nil : rank(idx)
+        let dirBits = dirs?.bits.withUnsafeBufferPointer { $0.baseAddress } ?? nil
+        let dirBefore = dirs?.before.withUnsafeBufferPointer { $0.baseAddress } ?? nil
         let joinedBytes = (others + [q]).joined().map { $0 }
         let joined = joinedBytes.withUnsafeBufferPointer { UnsafeBufferPointer(start: $0.baseAddress!, count: $0.count) }
         let othersPtrs = others.map { a in a.withUnsafeBufferPointer { UnsafeBufferPointer(start: $0.baseAddress!, count: $0.count) } }
-        defer { withExtendedLifetime(tableArrays) {}; withExtendedLifetime(joinedBytes) {} }
+        defer { withExtendedLifetime(tableArrays) {}; withExtendedLifetime(joinedBytes) {}; withExtendedLifetime(dirs) {} }
 
         // Arrays are not mutated while we're on `queue`, so raw pointers are safe for the scan.
-        let low = idx.low.withUnsafeBufferPointer { $0.baseAddress! }
-        let orig = idx.orig.withUnsafeBufferPointer { $0.baseAddress! }
-        let lowOff = idx.lowOff.withUnsafeBufferPointer { $0.baseAddress! }
-        let lowLen = idx.lowLen.withUnsafeBufferPointer { $0.baseAddress! }
-        let origOff = idx.origOff.withUnsafeBufferPointer { $0.baseAddress! }
-        let origLen = idx.origLen.withUnsafeBufferPointer { $0.baseAddress! }
-        let mask = idx.mask.withUnsafeBufferPointer { $0.baseAddress! }
-        let flags = idx.flags.withUnsafeBufferPointer { $0.baseAddress! }
-        let mtime = idx.mtime.withUnsafeBufferPointer { $0.baseAddress! }
-        let depth = idx.depth.withUnsafeBufferPointer { $0.baseAddress! }
-        let parent = idx.parent.withUnsafeBufferPointer { $0.baseAddress! }
+        let low = UnsafePointer(idx.low.ptr), orig = UnsafePointer(idx.orig.ptr)
+        let sameAsLow = FileIndex.sameAsLow
+        let lowOff = UnsafePointer(idx.lowOff.ptr)
+        let lowLen = UnsafePointer(idx.lowLen.ptr)
+        let origOff = UnsafePointer(idx.origOff.ptr)
+        let origLen = UnsafePointer(idx.origLen.ptr)
+        let mask = UnsafePointer(idx.mask.ptr)
+        let flags = UnsafePointer(idx.flags.ptr)
+        let mtime = UnsafePointer(idx.mtime.ptr)
+        let depth = UnsafePointer(idx.depth.ptr)
+        let parent = UnsafePointer(idx.parent.ptr)
         let src = source
+        let srcWords: UnsafePointer<UInt64>? = src?.words.withUnsafeBufferPointer { $0.baseAddress }   // `src` keeps it alive
 
         q.withUnsafeBufferPointer { qb in
             tops.withUnsafeMutableBufferPointer { topsB in
-                matched.withUnsafeMutableBufferPointer { matchedB in
+                words.withUnsafeMutableBufferPointer { wordsB in
+                  edges.withUnsafeMutableBufferPointer { edgesB in
+                    let wordsP = wordsB.baseAddress!
                     DispatchQueue.concurrentPerform(iterations: chunks) { c in
                         let lo = total * c / chunks, hi = total * (c + 1) / chunks
                         var top = TopK(limit)
-                        var mine: [Int32] = []
-                        mine.reserveCapacity(256)
+                        var cursor = src?.cursor(at: lo, words: srcWords!)
+                        var curWord = -1, curBits: UInt64 = 0
+                        var headWord = -1, headBits: UInt64 = 0
                         for k in lo..<hi {
-                            let i = src.map { Int($0[k]) } ?? k
+                            let i = cursor == nil ? k : cursor!.next()
                             let fl = flags[i]
                             if fl & (EntryFlag.dead | EntryFlag.root) != 0 { continue }
                             if mask[i] & qmask != qmask { continue }
                             let t = low + Int(lowOff[i]), n = Int(lowLen[i])
                             if !Matcher.isSubsequence(qb, t, n) { continue }
-                            mine.append(Int32(i))
-                            let o: UnsafePointer<UInt8>? = origLen[i] == lowLen[i] ? orig + Int(origOff[i]) : nil
+                            // Entries that pass the cheap test are remembered (as bits) to narrow the next keystroke.
+                            let wi = i >> 6
+                            if wi != curWord {
+                                if curWord >= 0 { if headWord < 0 { headWord = curWord; headBits = curBits } else { wordsP[curWord] = curBits } }
+                                curWord = wi; curBits = 0
+                            }
+                            curBits |= 1 << UInt64(i & 63)
+                            let oo = origOff[i]
+                            // A name that is already folded has no capitals, so it has no camelCase humps to find either.
+                            let o: UnsafePointer<UInt8>? = origLen[i] == lowLen[i] && oo != sameAsLow ? orig + Int(oo) : nil
                             let quality = Matcher.score(qb, t, n, o)
                             if quality < minQ { continue }
                             var s = quality
@@ -647,7 +812,8 @@ final class Engine {
                                 var bonus: Int32 = 0
                                 let p = parent[i]
                                 for w in 0..<othersPtrs.count {
-                                    let level = p >= 0 ? tables[w][Int(p)] : 0
+                                    // `tables` hold one byte per folder, numbered by `DirRank`.
+                                    let level = p >= 0 ? tables[w][Int(dirBefore![Int(p) >> 6]) + Int((dirBits![Int(p) >> 6] & ((1 << UInt64(Int(p) & 63)) &- 1)).nonzeroBitCount)] : 0
                                     if level > 0 { bonus += level == 2 ? 70 : 35; continue }
                                     if Matcher.isSubsequence(othersPtrs[w], t, n) && Matcher.score(othersPtrs[w], t, n, o) >= 330 { bonus += 30; continue }
                                     ok = false; break
@@ -667,12 +833,17 @@ final class Engine {
                             top.push(Hit(id: Int32(i), score: s))
                         }
                         topsB[c] = top
-                        matchedB[c] = mine
+                        edgesB[c] = (headWord, headBits, curWord, curBits)
                     }
+                  }
                 }
             }
         }
-        cache = (idx.generation, others, q, matched.flatMap { $0 })
+        for e in edges {
+            if e.head >= 0 { words[e.head] |= e.headBits }
+            if e.tail >= 0 { words[e.tail] |= e.tailBits }
+        }
+        cache = (idx.generation, others, q, MatchSet(words: words))
         var all = tops.flatMap(\.items)
         all.sort { $0.score > $1.score || ($0.score == $1.score && $0.id < $1.id) }
         return Array(all.prefix(limit))
@@ -698,13 +869,13 @@ final class Engine {
         var tops = [TopK](repeating: TopK(limit), count: chunks)
         let now = UInt32(Date().timeIntervalSince1970)
         let qmask = last.mask
-        let low = idx.low.withUnsafeBufferPointer { $0.baseAddress! }
-        let lowOff = idx.lowOff.withUnsafeBufferPointer { $0.baseAddress! }
-        let lowLen = idx.lowLen.withUnsafeBufferPointer { $0.baseAddress! }
-        let mask = idx.mask.withUnsafeBufferPointer { $0.baseAddress! }
-        let flags = idx.flags.withUnsafeBufferPointer { $0.baseAddress! }
-        let mtime = idx.mtime.withUnsafeBufferPointer { $0.baseAddress! }
-        let depth = idx.depth.withUnsafeBufferPointer { $0.baseAddress! }
+        let low = UnsafePointer(idx.low.ptr)
+        let lowOff = UnsafePointer(idx.lowOff.ptr)
+        let lowLen = UnsafePointer(idx.lowLen.ptr)
+        let mask = UnsafePointer(idx.mask.ptr)
+        let flags = UnsafePointer(idx.flags.ptr)
+        let mtime = UnsafePointer(idx.mtime.ptr)
+        let depth = UnsafePointer(idx.depth.ptr)
         q.withUnsafeBufferPointer { qb in
             tops.withUnsafeMutableBufferPointer { topsB in
                 DispatchQueue.concurrentPerform(iterations: chunks) { c in

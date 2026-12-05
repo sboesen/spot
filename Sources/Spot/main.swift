@@ -2,7 +2,7 @@ import AppKit
 import ServiceManagement
 
 let args = CommandLine.arguments
-if args.contains(where: { ["--query", "--bench", "--rebuild", "--watch-test"].contains($0) }) { CLI.run(args) }
+if args.contains(where: { ["--query", "--bench", "--rebuild", "--watch-test", "--bench-median", "--verify-cache"].contains($0) }) { CLI.run(args) }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var engine: Engine!
@@ -15,6 +15,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let config = Config.load()
         engine = Engine(config: config)
         engine.start()
+        // Older versions kept the whole index in one 90 MB file that was read into memory; it is no longer used.
+        if Config.demoDir == nil { try? FileManager.default.removeItem(atPath: Engine.legacySnapshotPath) }
         launcher = Launcher(engine: engine)
         hotkey = Hotkey { [weak self] in self?.launcher.toggle() }
         if Config.demoDir != nil || args.contains("--keytest") {

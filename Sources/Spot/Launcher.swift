@@ -106,7 +106,7 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate, QLPreview
     private var items: [Item] = []
     private var selected = 0
     private var generation = 0
-    private var icons = NSCache<NSString, NSImage>()
+    private var icons: NSCache<NSString, NSImage> = { let c = NSCache<NSString, NSImage>(); c.countLimit = 64; return c }()
     private var keyMonitor: Any?
     private var lastQuery = ""
 
@@ -224,6 +224,7 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate, QLPreview
         panel.makeKeyAndOrderFront(nil)
         panel.makeFirstResponder(field)
         installKeyMonitor()
+        engine.launcherShown()
     }
 
     /// For screenshots and testing: show with a query typed in. Prints the window number.
@@ -243,6 +244,7 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate, QLPreview
         content.cancel()
         panel.orderOut(nil)
         if let m = keyMonitor { NSEvent.removeMonitor(m); keyMonitor = nil }
+        engine.launcherHidden()
     }
 
     var stayOpen = false

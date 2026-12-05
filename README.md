@@ -68,9 +68,9 @@ Type `quit spot` to quit, or `rebuild` to re-index from scratch.
 
 ## How it stays fast
 
-- The whole index (~1.5M entries here) lives in memory as flat arrays. Each query scans it in parallel on every core, with a 32-bit letter mask that rejects most names before any byte comparison. While you keep typing, each keystroke filters only the previous matches. A query takes 1–6 ms.
+- The whole index (~1.5M entries here) is a set of flat columns in memory-mapped files, so it costs the process almost no memory (about 16 MB idle, 32 MB while typing nonstop, 35 MB during a full rebuild; macOS does not count mapped file pages, and Spot unmaps them again a few seconds after the launcher closes). Each query scans the columns in parallel on every core, with a 32-bit letter mask that rejects most names before any byte comparison. While you keep typing, each keystroke filters only the previous matches, remembered as one bit per entry. A query takes 1–6 ms.
 - The index is built with `getattrlistbulk`: names, types and modification times come back in one syscall per batch instead of one `stat` per file, and iCloud placeholders are listed without being downloaded. A full build of the home folder takes about 5 s, against more than 160 s for `fd` on `~/Documents` alone.
-- The index is saved to `~/Library/Caches/me.boesen.spot/index.bin` and loads in about 60 ms. At launch, FSEvents replays every change made since that save, so no full rescan is needed. While running, changed folders are re-listed and patched in place within about a second.
+- The index lives in `~/Library/Caches/me.boesen.spot/index.v4/` (one file per column) and opens in about 2 ms, since nothing is read or copied. At launch, FSEvents replays every change made since the last save, so no full rescan is needed. While running, changed folders are re-listed and patched in place within about a second. A rebuild writes straight into a new folder, so it never holds the index in memory either. One process owns the index at a time; a second one (for example `Spot --query` in a terminal while the app runs) gets a read-only view.
 - Junk is never indexed: `node_modules`, `.git`, build output, `vendor`, `~/Library`, hidden files, and the insides of bundles like `.app` or `.xcodeproj`. All of this is set in `~/.config/spot/config.json`.
 
 ## Testing

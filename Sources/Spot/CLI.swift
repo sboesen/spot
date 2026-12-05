@@ -5,6 +5,7 @@ enum CLI {
     static func run(_ args: [String]) -> Never {
         let engine = Engine(config: Config.load())
         if args.contains("--rebuild") {
+            guard engine.ownsIndex else { print("Spot is running and owns the index; quit it first (or set SPOT_INDEX_DIR)."); exit(1) }
             try? FileManager.default.removeItem(atPath: Engine.snapshotPath)
             let t0 = CFAbsoluteTimeGetCurrent()
             engine.queue.sync { engine.loadApps(); engine.rebuild(blocking: true) }
@@ -39,6 +40,54 @@ enum CLI {
             try? FileManager.default.removeItem(atPath: "\(dir)/\(name)-dir")
             Thread.sleep(forTimeInterval: 1.2)
             print("deleted  → gone:", !find(name))
+        }
+        if args.contains("--bench-median") {
+            // Each query typed one letter at a time, 15 rounds; reports the median time of every keystroke.
+            let queries = ["c", "ca", "cal", "cale", "calendar", "saf", "term", "pref", "wifi", "dark mode", "readme",
+                           "read me", "pdf", "downloads", "calnedar", "screenshto", "a", "e", "st", "zzzqqq", "tmp spot", "my doc"]
+            _ = engine.queue.sync { engine.search("warmup") }
+            var out: [String] = []
+            for q in queries {
+                var per: [[Double]] = []
+                for _ in 0..<15 {
+                    var times: [Double] = []
+                    var prefix = ""
+                    _ = engine.queue.sync { engine.search("zzqx9") }   // drop any narrowing state
+                    for ch in q {
+                        prefix.append(ch)
+                        let t0 = CFAbsoluteTimeGetCurrent()
+                        _ = engine.queue.sync { engine.search(prefix) }
+                        times.append((CFAbsoluteTimeGetCurrent() - t0) * 1000)
+                    }
+                    per.append(times)
+                }
+                let meds = (0..<q.count).map { k -> Double in let v = per.map { $0[k] }.sorted(); return v[v.count / 2] }
+                out.append(String(format: "%-10@ %@", q, meds.map { String(format: "%5.2f", $0) }.joined(separator: " ")))
+            }
+            print(out.joined(separator: "\n"))
+        }
+        if args.contains("--verify-cache") {
+            // Narrowed searches (typed letter by letter) must find what a cold scan of the whole index finds.
+            // Which of several exactly-tied hits survive the top-K cut depends on how the scan is sliced, so
+            // every hit scoring above the cut-off must match and the scores must be identical.
+            let qs = ["c","ca","cal","cale","calendar","saf","term","read me","readme","pdf","a","e","st","tmp spot","my doc","notes","index","main swift","config","photos","doc","xcode","zip","report","invoice","2024","img","mp4","the","ing","s","sp","spo","spot","un","und","tmp","t","tm"]
+            func hits(_ text: String) -> [Hit] {
+                let parts = text.split(separator: " ").map { Token(String($0)) }
+                return engine.queue.sync { engine.searchFiles(others: parts.dropLast().map(\.bytes), last: parts.last!, limit: 60) }
+            }
+            var bad = 0
+            for q in qs {
+                _ = hits("zzqx9")
+                var typed: [Hit] = []
+                var prefix = ""
+                for ch in q { prefix.append(ch); typed = hits(prefix) }
+                _ = hits("zzqx9")
+                let cold = hits(q)
+                let floor = cold.map(\.score).min() ?? 0
+                let above = { (h: [Hit]) in h.filter { $0.score > floor }.map { "\($0.id):\($0.score)" } }
+                if typed.map(\.score) != cold.map(\.score) || above(typed) != above(cold) { bad += 1; print("MISMATCH for '\(q)'") }
+            }
+            print("verify-cache: \(qs.count) queries, \(bad) mismatches")
         }
         if args.contains("--bench") {
             let queries = ["c", "ca", "cal", "cale", "calendar", "saf", "term", "pref", "wifi", "dark mode", "readme",
