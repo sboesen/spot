@@ -289,10 +289,11 @@ final class Engine {
     private var apps: [AppEntry] = []
     private var settings: [SettingEntry] = []
     let learning = Learning()
-    private var stream: FSEventStreamRef?
+    private var streams: [FSEventStreamRef] = []
     private var dirty = false
     private var rebuilding = false
     private var lastRebuildAt: CFAbsoluteTime = 0
+    private var rescanReason = ""
     private var lockFD: Int32 = -1
     private var cache: (gen: Int, others: [[UInt8]], last: [UInt8], set: MatchSet)?
     private var folderTables: [[UInt8]: (gen: Int, table: [UInt8])] = [:]
@@ -522,9 +523,28 @@ final class Engine {
     // MARK: Watching
 
     private func startWatching(since: UInt64) {
-        if let s = stream { FSEventStreamStop(s); FSEventStreamInvalidate(s); FSEventStreamRelease(s); stream = nil }
-        var paths = config.roots.map { (expandTilde($0) as NSString).standardizingPath }
-        paths += AppCatalog.folders.map(expandTilde)
+        for s in streams { FSEventStreamStop(s); FSEventStreamInvalidate(s); FSEventStreamRelease(s) }
+        streams = []
+        let std = { (p: String) in (expandTilde(p) as NSString).standardizingPath }
+        let inside = { (p: String, dir: String) in p == dir || p.hasPrefix(dir + "/") }
+        let watched = Array(Set(config.roots.map(std) + AppCatalog.folders.map(std)))
+        let excluded = Array(Set(config.excludePaths.map(std)))
+        // Excluded folders are left out of the stream itself, not just ignored when their events
+        // arrive. ~/Library alone writes far more than everything else in the home folder (Spot's own
+        // index lives there), and the more events a stream carries, the likelier macOS is to drop some
+        // and ask for a rescan of the whole root. A root inside an excluded folder (iCloud Drive lives in
+        // ~/Library) needs its own stream, since an exclusion covers the whole stream.
+        let nested = watched.filter { w in excluded.contains { inside(w, $0) } }
+        let outer = watched.filter { !nested.contains($0) }
+        for group in [outer, nested] where !group.isEmpty {
+            // FSEvents takes at most 8 exclusions; the shortest (widest) ones matter most.
+            let excl = excluded.filter { e in group.contains { inside(e, $0) && e != $0 } }
+                .sorted { $0.count < $1.count }.prefix(8)
+            if let s = makeStream(group, excluding: Array(excl), since: since) { streams.append(s) }
+        }
+    }
+
+    private func makeStream(_ paths: [String], excluding: [String], since: UInt64) -> FSEventStreamRef? {
         var ctx = FSEventStreamContext(version: 0, info: Unmanaged.passUnretained(self).toOpaque(), retain: nil, release: nil, copyDescription: nil)
         let cb: FSEventStreamCallback = { _, info, n, paths, flags, ids in
             let me = Unmanaged<Engine>.fromOpaque(info!).takeUnretainedValue()
@@ -534,10 +554,13 @@ final class Engine {
         let flags = UInt32(kFSEventStreamCreateFlagUseCFTypes | kFSEventStreamCreateFlagNoDefer)
         guard let s = FSEventStreamCreate(nil, cb, &ctx, paths as CFArray,
                                           since == 0 ? FSEventStreamEventId(kFSEventStreamEventIdSinceNow) : since,
-                                          0.3, flags) else { return }
+                                          0.3, flags) else { return nil }
+        if !excluding.isEmpty && !FSEventStreamSetExclusionPaths(s, excluding as CFArray) {
+            NSLog("spot: FSEvents refused the exclusions %@", excluding)
+        }
         FSEventStreamSetDispatchQueue(s, queue)
         FSEventStreamStart(s)
-        stream = s
+        return s
     }
 
     private func handle(_ paths: [String], _ flags: [FSEventStreamEventFlags], _ ids: [FSEventStreamEventId]) {
@@ -554,6 +577,14 @@ final class Engine {
                 appsChanged = true
             }
             let recursive = f & (kFSEventStreamEventFlagMustScanSubDirs) != 0
+            if recursive {
+                // Why macOS lost track: Spot fell behind (user), the kernel queue overflowed (kernel),
+                // or neither (history replay coalesced, or the folder changed too much to list).
+                rescanReason = f & kFSEventStreamEventFlagUserDropped != 0 ? "Spot fell behind and events were dropped"
+                    : f & kFSEventStreamEventFlagKernelDropped != 0 ? "the kernel dropped events under heavy file activity"
+                    : "no drop flag; replayed history or a coalesced change"
+                NSLog("spot: rescan requested for %@: %@ (flags 0x%x, event %llu)", p, rescanReason, f, ids[k])
+            }
             if let id = index.dirId(p) {
                 let r = recursive || (dirs[id]?.1 ?? false)
                 dirs[id] = (p, r)
@@ -567,7 +598,8 @@ final class Engine {
         if dirs.values.contains(where: { $0.1 }) {
             // A fresh walk already saw everything; a replayed request from just before it would only loop.
             if CFAbsoluteTimeGetCurrent() - lastRebuildAt < 30 { return }
-            NSLog("spot: FSEvents asked for a recursive rescan of %@; rebuilding in the background", dirs.values.first { $0.1 }!.0)
+            NSLog("spot: FSEvents asked for a recursive rescan of %@ (%@); rebuilding in the background",
+                  dirs.values.first { $0.1 }!.0, rescanReason)
             rebuild()
             return
         }
