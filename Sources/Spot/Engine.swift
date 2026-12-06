@@ -292,6 +292,7 @@ final class Engine {
     private var stream: FSEventStreamRef?
     private var dirty = false
     private var rebuilding = false
+    private var lastRebuildAt: CFAbsoluteTime = 0
     private var lockFD: Int32 = -1
     private var cache: (gen: Int, others: [[UInt8]], last: [UInt8], set: MatchSet)?
     private var folderTables: [[UInt8]: (gen: Int, table: [UInt8])] = [:]
@@ -458,6 +459,7 @@ final class Engine {
                     return
                 }
                 NSLog("spot: indexed %d entries in %.1f s", fresh.count, dt)
+                lastRebuildAt = CFAbsoluteTimeGetCurrent()
                 index = fresh
                 reset()
                 rebuilding = false
@@ -559,7 +561,20 @@ final class Engine {
         }
         if appsChanged { apps = AppCatalog.scan(aliases: config.aliases) }
         guard !dirs.isEmpty, !rebuilding else { return }
+        // "Rescan everything below here" (FSEvents dropped events, often for a whole root under heavy
+        // churn) would mean re-walking a big tree on this queue, and every search waits on this queue.
+        // A rebuild runs on its own thread while the current index keeps answering.
+        if dirs.values.contains(where: { $0.1 }) {
+            // A fresh walk already saw everything; a replayed request from just before it would only loop.
+            if CFAbsoluteTimeGetCurrent() - lastRebuildAt < 30 { return }
+            NSLog("spot: FSEvents asked for a recursive rescan of %@; rebuilding in the background", dirs.values.first { $0.1 }!.0)
+            rebuild()
+            return
+        }
+        let t0 = CFAbsoluteTimeGetCurrent()
         apply(dirs)
+        let dt = CFAbsoluteTimeGetCurrent() - t0
+        if dt > 0.1 { NSLog("spot: applying changes in %d folders took %.0f ms", dirs.count, dt * 1000) }
     }
 
     /// Re-lists changed folders and patches the index in place.
